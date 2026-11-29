@@ -47,7 +47,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30), "IST")
 OPEN_MIN = 9 * 60 + 15          # 09:15
 CLOSE_MIN = 15 * 60 + 30        # 15:30
@@ -78,7 +78,7 @@ DEFAULTS = {
     "flat_by": "15:10", "tick": 0.05,
     "budget": None, "max_loss_per_trade": None, "max_daily_loss": None,
     "max_trades_per_day": None, "min_reward_risk": None,
-    "cash_buffer_pct": 0, "max_position_pct": 100, "blocked": [], "paper": True,
+    "cash_buffer_pct": 0, "max_position_pct": 100, "leverage": 1, "blocked": [], "paper": True,
 }
 SETUP_NAMES = {"breakout_20d": "20-day closing-high breakout", "bull_flag": "bull flag",
                "reclaim_ma20": "reclaimed the 20-day average", "oversold": "oversold (RSI 14 under 30)",
@@ -815,19 +815,29 @@ def verdict(mc, target_r):
 
 # ------------------------------------------------------------------ sizing / risk logic
 
+def buying_power(cfg):
+    """(budget x leverage, leverage). Leverage is the user's own setting; 1 means cash."""
+    lev = float(cfg.get("leverage") or 1)
+    if lev < 1:
+        raise Stop("Leverage must be 1 or more (1 = cash).")
+    return cfg["budget"] * lev, lev
+
+
 def size_position(cfg, entry, stop):
     """Whole shares inside the stated limits. Returns (qty, limits, deciding limit)."""
     if not cfg.get("budget") or not cfg.get("max_loss_per_trade"):
         raise Stop("Sizing needs your numbers first: nse.py config --budget AMOUNT --max-loss AMOUNT. "
                    "Nothing is assumed for you.")
     risk = entry - stop
+    power, lev = buying_power(cfg)
+    lev_txt = "" if lev == 1 else " x %g leverage" % lev
     limits = [
         ("max loss", int(cfg["max_loss_per_trade"] / risk + 1e-9),
          "%s / %s risk a share" % (inr(cfg["max_loss_per_trade"]), inr(risk))),
-        ("position cap", int(cfg["budget"] * cfg["max_position_pct"] / 100 / entry + 1e-9),
-         "%g%% of %s / %s" % (cfg["max_position_pct"], inr(cfg["budget"], 0), inr(entry))),
-        ("cash", int(cfg["budget"] * (1 - cfg["cash_buffer_pct"] / 100) / entry + 1e-9),
-         "%s after a %g%% buffer / %s" % (inr(cfg["budget"], 0), cfg["cash_buffer_pct"], inr(entry))),
+        ("position cap", int(power * cfg["max_position_pct"] / 100 / entry + 1e-9),
+         "%g%% of %s%s / %s" % (cfg["max_position_pct"], inr(cfg["budget"], 0), lev_txt, inr(entry))),
+        ("cash" if lev == 1 else "buying power", int(power * (1 - cfg["cash_buffer_pct"] / 100) / entry + 1e-9),
+         "%s%s after a %g%% buffer / %s" % (inr(cfg["budget"], 0), lev_txt, cfg["cash_buffer_pct"], inr(entry))),
     ]
     qty = min(x[1] for x in limits)
     decider = next(x[0] for x in limits if x[1] == qty)
@@ -867,13 +877,21 @@ def check_order(o, cfg, now, journal_today, fresh_price=None):
         if facts["reward_risk"] + 1e-9 < cfg["min_reward_risk"]:
             blocks.append("reward:risk %.2f is under your minimum %g" % (facts["reward_risk"], cfg["min_reward_risk"]))
     if cfg.get("budget"):
+        power, lev = buying_power(cfg)
         value = qty * ref
-        if value > cfg["budget"] * cfg["max_position_pct"] / 100 + 1e-6:
-            blocks.append("position: %s is over %g%% of your %s budget"
-                          % (inr(value), cfg["max_position_pct"], inr(cfg["budget"], 0)))
-        if value > cfg["budget"] * (1 - cfg["cash_buffer_pct"] / 100) + 1e-6:
-            blocks.append("cash: %s needs more than your budget after the %g%% buffer (no margin is assumed)"
-                          % (inr(value), cfg["cash_buffer_pct"]))
+        facts["position_value"], facts["capital_multiple"], facts["leverage"] = value, value / cfg["budget"], lev
+        facts["loss_pct_capital"] = loss / cfg["budget"] * 100
+        what = ("%s budget" % inr(cfg["budget"], 0) if lev == 1
+                else "%s buying power (%s x %g)" % (inr(power, 0), inr(cfg["budget"], 0), lev))
+        if value > power * cfg["max_position_pct"] / 100 + 1e-6:
+            blocks.append("position: %s is over %g%% of your %s" % (inr(value), cfg["max_position_pct"], what))
+        if value > power * (1 - cfg["cash_buffer_pct"] / 100) + 1e-6:
+            if lev == 1:
+                blocks.append("cash: %s needs more than your budget after the %g%% buffer (no margin is assumed)"
+                              % (inr(value), cfg["cash_buffer_pct"]))
+            else:
+                blocks.append("buying power: %s needs more than your %s after the %g%% buffer"
+                              % (inr(value), what, cfg["cash_buffer_pct"]))
     else:
         warns.append("no budget set, so position and cash limits were not checked")
     used = sum(j.get("max_loss", 0) for j in journal_today)
@@ -1454,10 +1472,22 @@ def cmd_size(a):
         raise Stop("Refused: zero shares fit. The stop is too far for your max loss, or the budget too small.")
     loss = qty * risk
     out("%d shares = %s. Max loss at the stop: %d x %s = %s. Reward:risk %.2f."
-        % (qty, inr(qty * entry), qty, inr(risk), inr(loss), rr), COST_NOTE,
-        "No margin or leverage is assumed: this is sized as cash.")
+        % (qty, inr(qty * entry), qty, inr(risk), inr(loss), rr))
+    power, lev = buying_power(cfg)
+    out("That max loss is %.2f%% of your %s capital." % (loss / cfg["budget"] * 100, inr(cfg["budget"], 0)))
+    if lev == 1:
+        out("No margin or leverage is assumed: this is sized as cash.")
+    else:
+        out("Position is %.2fx your capital (your limit: %gx). Margin at %gx: about %s. Your broker's margin for "
+            "this stock (VAR + ELM) may be higher, which lowers the size: check it there."
+            % (qty * entry / cfg["budget"], lev, lev, inr(qty * entry / lev)),
+            "With leverage a gap or slippage past the stop costs more than the max loss shown, in rupees and "
+            "as a share of capital.")
+    out(COST_NOTE)
     order = {"symbol": sym, "exchange": "NSE", "side": "buy", "qty": qty, "type": "market",
              "product": "intraday", "stop": plan["stop"], "target": plan["target"], "paper": True,
+             "leverage": lev, "position_value": round(qty * entry, 2),
+             "capital_multiple": round(qty * entry / cfg["budget"], 2),
              "why": "%s: %d shares, bound by %s (%d x %s = %s at the stop)"
                     % (sym, qty, decider, qty, inr(risk), inr(loss)),
              "plan": {"date": plan["date"], "entry": plan["entry"], "sized_at": entry, "stop": plan["stop"],
@@ -1671,12 +1701,15 @@ def cmd_config(a):
     cur = read_json(path, {}) or {}
     sets = {"budget": a.budget, "max_loss_per_trade": a.max_loss, "max_daily_loss": a.max_daily_loss,
             "max_trades_per_day": a.max_trades, "min_reward_risk": a.min_rr, "cash_buffer_pct": a.cash_buffer,
-            "max_position_pct": a.max_position, "flat_by": a.flat_by, "no_entries_after": a.no_entries_after,
+            "max_position_pct": a.max_position, "leverage": a.leverage, "flat_by": a.flat_by,
+            "no_entries_after": a.no_entries_after,
             "no_entries_before": a.no_entries_before, "tick": a.tick}
     changed = {k: v for k, v in sets.items() if v is not None}
     for k in ("flat_by", "no_entries_after", "no_entries_before"):
         if k in changed:
             hhmm_to_min(changed[k])
+    if "leverage" in changed and changed["leverage"] < 1:
+        raise Stop("Leverage must be 1 or more (1 = cash).")
     if a.block:
         changed["blocked"] = sorted(set((cur.get("blocked") or []) + [norm(s) for s in a.block.replace(",", " ").split()]))
     if changed:
@@ -1688,7 +1721,10 @@ def cmd_config(a):
     out("Config (%s):" % path)
     for k in DEFAULTS:
         out("  %-20s %s%s" % (k, cfg[k] if cfg[k] is not None else "not set", "" if k in cur else "  (default)"))
-    out("Budget, max loss per trade and the daily limits are yours to set; nothing is assumed. Paper only.")
+    if float(cfg.get("leverage") or 1) > 1:
+        out("Leverage %gx: buying power %s. This is your setting, not a check of what your broker allows for a "
+            "given stock." % (cfg["leverage"], inr(cfg["budget"] * cfg["leverage"], 0) if cfg.get("budget") else "needs a budget"))
+    out("Budget, max loss per trade, leverage and the daily limits are yours to set; nothing is assumed. Paper only.")
     return 0
 
 
@@ -1781,6 +1817,7 @@ def build_parser():
     sp.add_argument("--min-rr", type=float)
     sp.add_argument("--cash-buffer", type=float)
     sp.add_argument("--max-position", type=float)
+    sp.add_argument("--leverage", type=float, help="intraday leverage you plan to use (1 = cash)")
     sp.add_argument("--flat-by")
     sp.add_argument("--no-entries-after")
     sp.add_argument("--no-entries-before")

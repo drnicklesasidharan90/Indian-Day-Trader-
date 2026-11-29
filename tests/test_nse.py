@@ -312,6 +312,35 @@ class TestSizeAndRisk(Base):
         qty, _, decider = nse.size_position(self.cfg(max_loss_per_trade=50000, cash_buffer_pct=10), 4963.9, 4923.0)
         self.assertEqual((qty, decider), (36, "cash"))
 
+    def test_leverage_raises_the_ceiling_not_the_size(self):
+        cash = self.cfg(budget=350000, max_loss_per_trade=10000)
+        qty, _, decider = nse.size_position(cash, 4063.5, 4009.1)
+        self.assertEqual(qty, 86)                      # capped by the cash, not by the max loss
+        self.assertIn(decider, ("position cap", "cash"))
+        lev = dict(cash, leverage=5)
+        qty, limits, decider = nse.size_position(lev, 4063.5, 4009.1)
+        self.assertEqual((qty, decider), (183, "max loss"))
+        self.assertEqual([x[0] for x in limits], ["max loss", "position cap", "buying power"])
+        self.assertEqual(limits[2][1], 430)
+        tight = dict(lev, max_loss_per_trade=50000)
+        self.assertEqual(nse.size_position(tight, 4063.5, 4009.1)[0], 430)
+        with self.assertRaises(nse.Stop):
+            nse.size_position(dict(cash, leverage=0.5), 4063.5, 4009.1)
+
+    def test_leverage_in_the_risk_check(self):
+        o = {"symbol": "BSE", "side": "buy", "qty": 183, "stop": 4009.1, "target": 4172.3,
+             "plan": {"date": "2026-11-27", "entry": 4063.5}}
+        now = at("2026-11-27 09:36")
+        cash = self.cfg(budget=350000, max_loss_per_trade=10000)
+        self.assertTrue(any(x.startswith("cash") for x in nse.check_order(o, cash, now, [])[0]))
+        b, _, f = nse.check_order(o, dict(cash, leverage=5), now, [])
+        self.assertEqual(b, [])
+        self.assertAlmostEqual(f["capital_multiple"], 183 * 4063.5 / 350000)
+        self.assertAlmostEqual(f["loss_pct_capital"], 183 * 54.4 / 350000 * 100, places=3)
+        big = dict(o, qty=431)
+        self.assertTrue(any(x.startswith("buying power") for x in
+                            nse.check_order(big, dict(cash, leverage=5, max_loss_per_trade=50000), now, [])[0]))
+
     def test_pass(self):
         b, w, f = nse.check_order(self.order(), self.cfg(), at("2026-11-27 10:20"), [])
         self.assertEqual(b, [])
