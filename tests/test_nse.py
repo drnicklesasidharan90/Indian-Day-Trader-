@@ -49,6 +49,7 @@ def day_from(closes, highs=None, vols=None):
 class Base(unittest.TestCase):
     def setUp(self):
         nse.Ctx.offline, nse.Ctx.now_arg = FIX, None
+        nse.Ctx.bars_file, nse.Ctx.bars_delay = None, None
         self.tmp = tempfile.mkdtemp()
         nse.Ctx.sdir = self.tmp
         nse._hol.clear()
@@ -460,6 +461,53 @@ class TestCommandLine(Base):
         code, text = run(self.tmp, "scan", "--symbols", "HAL,NOSUCHSYMBOL", "--now", "2026-11-29 14:00", "--no-write")
         self.assertIn("Fetched 1 of 2 charts (1 failed", text)
         self.assertIn("PARTIAL", text)
+
+    def _bars_file(self, upto_slot, symbol="NSE_DLY:HAL"):
+        nse.Ctx.offline = FIX
+        _, bars = nse.chart("HAL", "60d")
+        day = nse.sessions(bars)[dt.date(2026, 11, 27)]
+        rows = [[day[k]["t"], day[k]["o"], day[k]["h"], day[k]["l"], day[k]["c"], day[k]["v"]]
+                for k in sorted(day) if k <= upto_slot]
+        path = os.path.join(self.tmp, "tv.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"symbol": symbol, "resolution": "5", "rows": rows}, fh)
+        return path
+
+    def test_tradingview_bars_give_the_same_trigger(self):
+        path = self._bars_file(12)
+        code, text = run(self.tmp, "entry", "HAL", "--bars", path, "--bars-delay", "0", "--write", *self.NOW)
+        self.assertEqual(code, 0)
+        self.assertIn("TRIGGERED 09:35 at \u20b94,963.90", text)
+        self.assertIn("TradingView chart, real-time feed", text)
+        with open(os.path.join(self.tmp, "entry.json"), encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)["source"], "TradingView chart bars")
+        self.assertEqual(run(self.tmp, "plan", "--write", *self.NOW)[0], 0)
+        code, text = run(self.tmp, "levels")
+        lv = json.loads(text)
+        self.assertEqual([x["name"] for x in lv["lines"]], ["Range high", "Range low", "Entry", "Stop", "Target"])
+        self.assertEqual([x["price"] for x in lv["lines"]], [4939.0, 4907.0, 4963.9, 4923.0, 5045.7])
+        self.assertEqual(lv["tv_symbol"], "NSE:HAL")
+        self.assertEqual(lv["session_open"], int(at("2026-11-27 09:15").timestamp()))
+        self.assertEqual(lv["flat_by"], int(at("2026-11-27 15:10").timestamp()))
+
+    def test_delayed_tradingview_feed_is_said_not_hidden(self):
+        path = self._bars_file(1)                    # a 15-minute-late feed at 09:36 has only two bars
+        code, text = run(self.tmp, "entry", "HAL", "--bars", path, "--bars-delay", "900", "--now", "2026-11-27 09:36")
+        self.assertEqual(code, 1)
+        self.assertIn("NO DATA", text)
+        path = self._bars_file(9)                    # at 10:20 the feed has reached the 10:00 bar
+        code, text = run(self.tmp, "entry", "HAL", "--bars", path, "--bars-delay", "900", *self.NOW)
+        self.assertIn("TRIGGERED 09:35", text)
+        self.assertIn("feed is 15 minutes behind the clock", text)
+        self.assertIn("delayed 15 minutes", text)
+
+    def test_wrong_bars_are_refused(self):
+        path = self._bars_file(12, symbol="NSE:SBIN")
+        code, text = run(self.tmp, "entry", "HAL", "--bars", path, *self.NOW)
+        self.assertEqual(code, 1)
+        self.assertIn("bars file is for SBIN, not HAL", text)
+        code, text = run(self.tmp, "entry", "HAL", "--bars", os.path.join(self.tmp, "missing.json"), *self.NOW)
+        self.assertIn("No bars file", text)
 
     def test_no_order_route_exists(self):
         with open(os.path.join(ROOT, "nse.py"), encoding="utf-8") as fh:

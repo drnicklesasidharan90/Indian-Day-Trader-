@@ -39,6 +39,25 @@ Every command takes `--now "YYYY-MM-DD HH:MM"` (IST) to replay a past session
 from Yahoo's last 60 days, `--offline DIR` to read saved Yahoo files, and
 `--dir` for the state folder (default `trader-nse/`).
 
+## TradingView (optional)
+
+The tool can take the day's 5-minute bars from a TradingView chart instead of
+Yahoo, so the range and trigger match what is on your screen, and it can hand
+the plan back as lines to draw.
+
+```bash
+python3 nse.py entry HAL --bars tv-HAL.json --bars-delay 0 --write   # bars exported from the chart
+python3 nse.py plan --write
+python3 nse.py levels                                                # JSON: range, entry, stop, target lines
+```
+
+`--bars` wants `{"symbol": "NSE:HAL", "resolution": "5", "rows": [[time, open, high, low, close, volume], ...]}`
+with unix-second bar open times. `--bars-delay` is that feed's delay in
+seconds; a delayed feed is said in the output, and a trigger read from it is
+already that old. The replay still draws its 60 days from Yahoo. Driving the
+TradingView app (switching the chart, reading bars, drawing lines) is done by
+the assistant through a TradingView connection, not by this file.
+
 ## What is NSE-specific
 
 | | |
@@ -71,7 +90,7 @@ from Yahoo's last 60 days, `--offline DIR` to read saved Yahoo files, and
 python3 -m unittest discover -s tests -v
 ```
 
-46 offline tests on real Yahoo data for HAL.NS (60 days of 5-minute bars to
+49 offline tests on real Yahoo data for HAL.NS (60 days of 5-minute bars to
 Fri 2026-11-27).
 
 ## Not financial advice

@@ -47,7 +47,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30), "IST")
 OPEN_MIN = 9 * 60 + 15          # 09:15
 CLOSE_MIN = 15 * 60 + 30        # 15:30
@@ -93,6 +93,8 @@ class Ctx:
     offline = None
     sdir = "trader-nse"
     now_arg = None
+    bars_file = None      # today's 5-minute bars exported from a TradingView chart
+    bars_delay = None     # that feed's delay in seconds, when known
 
 
 # ------------------------------------------------------------------ small helpers
@@ -441,9 +443,51 @@ def is_live(date):
     return date == real_now().date() and not Ctx.offline
 
 
+def read_bars_file(sym):
+    """Bars exported from a TradingView chart: {"symbol":..., "rows": [[t,o,h,l,c,v],...]} or a bare list."""
+    try:
+        with open(Ctx.bars_file, encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except FileNotFoundError:
+        raise Stop("No bars file at %s." % Ctx.bars_file)
+    except ValueError:
+        raise Stop("%s is not valid JSON." % Ctx.bars_file)
+    rows = raw.get("rows") if isinstance(raw, dict) else raw
+    if isinstance(raw, dict) and raw.get("symbol"):
+        got = str(raw["symbol"]).split(":")[-1].upper()
+        if got != sym:
+            raise Stop("Refused: the bars file is for %s, not %s." % (got, sym))
+    if isinstance(raw, dict) and raw.get("resolution") not in (None, "5", 5):
+        raise Stop("Refused: the bars file is on the %s timeframe; this needs 5-minute bars." % raw["resolution"])
+    bars = []
+    try:
+        for r in rows:
+            t, o, h, l, c = r[0], r[1], r[2], r[3], r[4]
+            bars.append({"t": int(t), "o": float(o), "h": float(h), "l": float(l), "c": float(c),
+                         "v": int(r[5]) if len(r) > 5 and r[5] is not None else 0})
+    except (TypeError, ValueError, IndexError):
+        raise Stop("The bars file needs rows of [time, open, high, low, close, volume].")
+    if not bars:
+        raise Stop("The bars file is empty.")
+    return bars
+
+
+def data_note():
+    if Ctx.bars_file:
+        d = Ctx.bars_delay
+        return ("Prices: bars read from your TradingView chart%s. Not a live feed."
+                % ("" if d is None else (", real-time feed" if d == 0 else ", a feed delayed %d minutes" % round(d / 60))))
+    return DATA_NOTE
+
+
 def load_day(sym, now):
     """({slot: bar} for now's date, previous close, all sessions)."""
     date = now.date()
+    if Ctx.bars_file:
+        ses = sessions(read_bars_file(sym))
+        earlier = sorted(d for d in ses if d < date)
+        prev = ses[earlier[-1]][max(ses[earlier[-1]])]["c"] if earlier else None
+        return ses.get(date, {}), prev, ses
     rng = "1d" if is_live(date) else "60d"
     meta, bars = chart(sym, rng)
     ses = sessions(bars)
@@ -555,7 +599,7 @@ def evaluate_entry(day, n_done, cfg, setup="orb", level=None, min_vol_x=None):
         return res
     rng = [day.get(i) for i in range(or_bars)]
     if any(b is None for b in rng):
-        res.update(status="no-data", reason="a bar of the opening range is missing from Yahoo's data")
+        res.update(status="no-data", reason="a bar of the opening range is missing from the data")
         return res
     res["or_high"] = max(b["h"] for b in rng)
     res["or_low"] = min(b["l"] for b in rng)
@@ -1186,7 +1230,10 @@ def entry_report(sym, now, cfg, a):
              "opening-range breakout (%d-minute range)" % cfg["or_minutes"] if a.setup == "orb"
              else "close above %s" % inr(a.level or 0))]
     rec = {"symbol": sym, "date": now.date().isoformat(), "setup": a.setup, "as_of": now.isoformat(),
-           "interval": "5m", "source": "Yahoo Finance chart API (free, unofficial, may be delayed)"}
+           "interval": "5m", "source": ("TradingView chart bars" if Ctx.bars_file
+                                        else "Yahoo Finance chart API (free, unofficial, may be delayed)")}
+    if Ctx.bars_file and Ctx.bars_delay is not None:
+        rec["feed_delay_s"] = Ctx.bars_delay
     if ph == "closed":
         lines.append("MARKET CLOSED: %s." % why)
         rec["status"] = "closed"
@@ -1197,7 +1244,8 @@ def entry_report(sym, now, cfg, a):
         return rec, lines
     day, prev, _ = load_day(sym, now)
     if not day:
-        lines.append("NO DATA: Yahoo has no 5-minute bars for %s on %s." % (sym, now.date()))
+        lines.append("NO DATA: no 5-minute bars for %s on %s in %s." % (
+            sym, now.date(), "the TradingView bars supplied" if Ctx.bars_file else "Yahoo's data"))
         rec["status"] = "no-data"
         return rec, lines
     n_done = completed_bars(now.date(), now)
@@ -1245,13 +1293,16 @@ def entry_report(sym, now, cfg, a):
                      % min_to_hhmm(OPEN_MIN + (n_done + 1) * BAR))
     have = max((k for k in day if k < n_done), default=None)
     if have is not None and n_done - 1 - have >= 1 and have < LAST_SLOT:
-        lines.append("NOTE Yahoo's last closed bar is the %s bar: the feed is %d minutes behind the clock."
+        lines.append("NOTE the last closed bar in the data is the %s bar: the feed is %d minutes behind the clock."
                      % (min_to_hhmm(OPEN_MIN + have * BAR), (n_done - 1 - have) * BAR))
         rec["feed_lag_min"] = (n_done - 1 - have) * BAR
+    if Ctx.bars_file and Ctx.bars_delay:
+        lines.append("NOTE this TradingView feed is delayed %d minutes: a trigger shows here that long after "
+                     "it happened, so the entry price is already stale." % round(Ctx.bars_delay / 60))
     bt = band_text(sym, prev)
     if bt:
         lines.append(bt)
-    lines.append(DATA_NOTE)
+    lines.append(data_note())
     return rec, lines
 
 
@@ -1370,6 +1421,34 @@ def cmd_plan(a):
     if a.write:
         write_json(spath("plan.json"), plan)
         out("Wrote %s. Next: nse.py replay --write" % spath("plan.json"))
+    return 0
+
+
+def cmd_levels(a):
+    """The plan as drawing instructions for a chart (JSON): one horizontal line per level."""
+    plan, cfg = read_json(spath("plan.json")), load_config()
+    if not plan:
+        raise Stop("No plan yet. Run: nse.py plan --write")
+    d = dt.date.fromisoformat(plan["date"])
+
+    def ts(minute):
+        return int(dt.datetime(d.year, d.month, d.day, minute // 60, minute % 60, tzinfo=IST).timestamp())
+    t0 = ts(OPEN_MIN)
+    lines = []
+    if plan.get("or_high") is not None and plan.get("or_low") is not None:
+        lines += [{"name": "Range high", "price": plan["or_high"], "color": "#2E86C1"},
+                  {"name": "Range low", "price": plan["or_low"], "color": "#2E86C1"}]
+    lines += [{"name": "Entry", "price": plan["entry"], "color": "#1B4F72"},
+              {"name": "Stop", "price": plan["stop"], "color": "#C0392B"},
+              {"name": "Target", "price": plan["target"], "color": "#17A589"}]
+    for ln in lines:
+        ln["time"] = t0
+        ln["label"] = "%s %s %s" % (plan["symbol"], ln["name"], inr(ln["price"]))
+    out(json.dumps({"symbol": plan["symbol"], "tv_symbol": "NSE:" + plan["symbol"], "date": plan["date"],
+                    "resolution": "5", "session_open": t0, "range_end": ts(OPEN_MIN + int(cfg["or_minutes"])),
+                    "entry_time": ts(hhmm_to_min(plan["entry_time"])) if plan.get("entry_time") else None,
+                    "flat_by": ts(hhmm_to_min(plan["flat_by"])), "session_close": ts(CLOSE_MIN),
+                    "lines": lines}, indent=1, ensure_ascii=False))
     return 0
 
 
@@ -1735,6 +1814,9 @@ def build_parser():
     common.add_argument("--now", help='pin the clock: "YYYY-MM-DD HH:MM" IST (replays a past session)')
     common.add_argument("--offline", help="folder of saved Yahoo JSON files instead of the network")
     common.add_argument("--dir", default="trader-nse", help="state folder (default trader-nse)")
+    common.add_argument("--bars", help="JSON file of 5-minute bars read from a TradingView chart "
+                        "({symbol, rows: [[time, open, high, low, close, volume], ...]}); used by entry and plan")
+    common.add_argument("--bars-delay", type=int, help="that chart feed's delay in seconds (0 = real time)")
     p = argparse.ArgumentParser(prog="nse.py", description="Intraday research tools for NSE cash equities. "
                                 "Analysis and paper trading only.")
     p.add_argument("--version", action="version", version=VERSION)
@@ -1780,6 +1862,7 @@ def build_parser():
     sp.add_argument("--flat-by")
     sp.add_argument("--write", action="store_true")
     sp.add_argument("--show", action="store_true")
+    add("levels", cmd_levels, "the plan as chart drawing instructions (JSON)")
     sp = add("replay", cmd_replay, "10,000 seeded replays of the rest of the session, plus the history")
     sp.add_argument("--replays", type=int, default=10000)
     sp.add_argument("--seed", type=int, default=19)
@@ -1832,6 +1915,7 @@ def main(argv=None):
         build_parser().print_help()
         return 2
     Ctx.offline, Ctx.sdir, Ctx.now_arg = a.offline, a.dir, a.now
+    Ctx.bars_file, Ctx.bars_delay = a.bars, a.bars_delay
     _hol.clear()
     try:
         return a.fn(a)
